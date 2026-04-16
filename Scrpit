@@ -1,0 +1,554 @@
+const CLogger = function(serviceName) {
+	this.serviceName = serviceName;
+	this.INFO = 4;
+	this.WARN = 3;
+	this.ERROR = 2;
+	this.log = function(level, msg) {
+		Zabbix.log(level, '[' + this.serviceName + '] ' + msg);
+	}
+};
+
+const CWebhook = function(value) {
+	try {
+		var params = JSON.parse(value);
+
+		if (['0', '1', '2', '3', '4'].indexOf(params.event_source) === -1) {
+			throw 'Incorrect "event_source" parameter given: ' + params.event_source + '. Must be 0-4.';
+		}
+
+		if (['0', '3', '4'].indexOf(params.event_source) !== -1
+			&& ['0', '1'].indexOf(params.event_value) === -1) {
+			throw 'Incorrect "event_value" parameter given: ' + params.event_value + '. Must be 0 or 1.';
+		}
+
+		if (params.event_source === '0' && ['0', '1'].indexOf(params.event_update_status) === -1) {
+			throw 'Incorrect "event_update_status" parameter given: ' + params.event_update_status + '. Must be 0 or 1.';
+		}
+
+		if (params.event_source === '4') {
+			if (['0', '1', '2', '3', '4', '5'].indexOf(params.event_update_nseverity) !== -1
+				&& params.event_update_nseverity != params.event_nseverity) {
+				params.event_nseverity = params.event_update_nseverity;
+				params.event_severity = params.event_update_severity;
+				params.event_update_status = '1';
+			}
+		}
+
+		this.runCallback = function(name, params) {
+			if (typeof this[name] === 'function') {
+				return this[name].apply(this, [params]);
+			}
+		};
+
+		this.handleEvent = function(source, event) {
+			const alert = { source: source, event: event };
+			return [
+				this.runCallback('on' + source + event, alert),
+				this.runCallback('on' + event, alert),
+				this.runCallback('onEvent', alert)
+			];
+		};
+
+		this.handleEventless = function(source) {
+			const alert = { source: source, event: null };
+			return [
+				this.runCallback('on' + source, alert),
+				this.runCallback('onEvent', alert)
+			];
+		};
+
+		this.run = function() {
+			var results = [];
+
+			if (typeof this.httpProxy === 'string' && this.httpProxy.trim() !== '') {
+				this.request.setProxy(this.httpProxy);
+			}
+
+			const types = {
+				'0': 'Trigger',
+				'1': 'Discovery',
+				'2': 'Autoreg',
+				'3': 'Internal',
+				'4': 'Service'
+			};
+
+			if (['0', '3', '4'].indexOf(this.params.event_source) !== -1) {
+				var event;
+
+				if (this.params.event_value === '0') {
+					event = 'Resolve';
+				}
+				else if (this.params.event_update_status === '1') {
+					event = 'Update';
+				}
+				else {
+					event = 'Problem';
+				}
+
+				results = this.handleEvent(types[this.params.event_source], event);
+			}
+			else if (typeof types[this.params.event_source] !== 'undefined') {
+				results = this.handleEventless(types[this.params.event_source]);
+			}
+			else {
+				throw 'Unexpected "event_source": ' + this.params.event_source;
+			}
+
+			for (var idx in results) {
+				if (typeof results[idx] !== 'undefined') {
+					return JSON.stringify(results[idx]);
+				}
+			}
+		};
+
+		this.httpProxy = params.http_proxy;
+		this.params = params;
+		this.runCallback('onCheckParams', {});
+	}
+	catch (error) {
+		throw 'Webhook processing failed: ' + error;
+	}
+};
+
+const CParamValidator = {
+	isType: function(value, type) {
+		if (type === 'array') return Array.isArray(value);
+		if (type === 'integer') return CParamValidator.isInteger(value);
+		if (type === 'float') return CParamValidator.isFloat(value);
+		return (typeof value === type);
+	},
+
+	isInteger: function(value) {
+		if (!CParamValidator.ifMatch(value, /^-?\d+$/)) return false;
+		return !isNaN(parseInt(value, 10));
+	},
+
+	isFloat: function(value) {
+		if (!CParamValidator.ifMatch(value, /^-?\d+\.\d+$/)) return false;
+		return !isNaN(parseFloat(value));
+	},
+
+	isDefined: function(value) {
+		return !CParamValidator.isType(value, 'undefined');
+	},
+
+	isEmpty: function(value) {
+		if (!CParamValidator.isType(value, 'string')) {
+			throw 'Value "' + value + '" must be a string to be checked for emptiness.';
+		}
+		return (value.trim() === '');
+	},
+
+	isMacroSet: function(value, macro) {
+		if (CParamValidator.isDefined(macro)) {
+			return !(CParamValidator.ifMatch(value, '^\\{' + macro + '\\}$'));
+		}
+		return !(CParamValidator.ifMatch(value, '^\\{[$#]{0,1}[A-Z_\\.]+[\\:]{0,1}["]{0,1}.*["]{0,1}\\}$') || value === '*UNKNOWN*');
+	},
+
+	withinRange: function(value, min, max) {
+		if (!CParamValidator.isType(value, 'number')) {
+			throw 'Value "' + value + '" must be a number to be checked for range.';
+		}
+		if (value < ((CParamValidator.isDefined(min)) ? min : value)
+			|| value > ((CParamValidator.isDefined(max)) ? max : value)) {
+			return false;
+		}
+		return true;
+	},
+
+	inArray: function(value, array) {
+		if (!CParamValidator.isType(array, 'array')) {
+			throw 'The array must be an array to check the value for existing in it.';
+		}
+		return (array.indexOf((typeof value === 'string') ? value.toLowerCase() : value) !== -1);
+	},
+
+	ifMatch: function(value, regex) {
+		return (new RegExp(regex)).test(value);
+	},
+
+	checkURL: function(value) {
+		if (CParamValidator.isEmpty(value)) {
+			throw 'URL value "' + value + '" must be a non-empty string.';
+		}
+		if (!CParamValidator.ifMatch(value, '^(http|https):\\/\\/.+')) {
+			throw 'URL value "' + value + '" must contain a schema.';
+		}
+		return value.endsWith('/') ? value.slice(0, -1) : value;
+	},
+
+	check: function(key, rule, params) {
+		if (!CParamValidator.isDefined(rule.type)) {
+			throw 'Mandatory attribute "type" has not been defined for parameter "' + key + '".';
+		}
+		if (!CParamValidator.isDefined(params[key])) {
+			throw 'Checked parameter "' + key + '" was not found in the list of input parameters.';
+		}
+
+		var value = params[key],
+			error_message = null;
+
+		switch (rule.type) {
+			case 'string':
+				if (!CParamValidator.isType(value, 'string')) {
+					throw 'Value "' + key + '" must be a string.';
+				}
+				if (CParamValidator.isEmpty(value)) {
+					error_message = 'Value "' + key + '" must be a non-empty string';
+					break;
+				}
+				if (CParamValidator.isDefined(rule.url) && rule.url === true) {
+					value = CParamValidator.checkURL(value);
+				}
+				break;
+
+			case 'integer':
+				if (!CParamValidator.isInteger(value)) {
+					error_message = 'Value "' + key + '" must be an integer';
+					break;
+				}
+				value = parseInt(value, 10);
+				break;
+
+			default:
+				throw 'Unexpected attribute type "' + rule.type + '" for value "' + key + '".';
+		}
+
+		params[key] = value;
+
+		if (error_message !== null) {
+			throw 'Incorrect value for variable "' + key + '". ' + error_message;
+		}
+
+		return this;
+	},
+
+	validate: function(rules, params) {
+		if (!CParamValidator.isType(params, 'object') || CParamValidator.isType(params, 'array')) {
+			throw 'Incorrect parameters value. The value must be an object.';
+		}
+		for (var key in rules) {
+			CParamValidator.check(key, rules[key], params);
+		}
+	}
+};
+
+const CHttpRequest = function(logger) {
+	this.request = new HttpRequest();
+	this.logger = (typeof logger !== 'object' || logger === null) ? Zabbix : logger;
+
+	this.clearHeader = function() {
+		this.request.clearHeader();
+	};
+
+	this.addHeaders = function(value) {
+		var headers = [];
+		if (typeof value === 'object' && value !== null) {
+			Object.keys(value).forEach(function(key) {
+				headers.push(key + ': ' + value[key]);
+			});
+		}
+		else if (typeof value === 'string') {
+			value.split('\r\n').forEach(function(header) {
+				headers.push(header);
+			});
+		}
+
+		for (var idx in headers) {
+			this.request.addHeader(headers[idx]);
+		}
+	};
+
+	this.setProxy = function(proxy) {
+		this.request.setProxy(proxy);
+	};
+
+	this.plainRequest = function(method, url, data) {
+		var resp = null;
+		method = method.toLowerCase();
+		this.logger.log(4, 'Sending ' + method + ' request to ' + url + ': ' + JSON.stringify(data));
+		resp = this.request[method](url, data);
+		this.logger.log(4, 'Response has been received: ' + resp);
+		return resp;
+	};
+
+	this.jsonRequest = function(method, url, data) {
+		this.addHeaders('Content-Type: application/json');
+		var resp = this.plainRequest(method, url, JSON.stringify(data));
+
+		if (resp === null || typeof resp === 'undefined' || resp === '') {
+			return {};
+		}
+
+		try {
+			resp = JSON.parse(resp);
+		}
+		catch (error) {
+			throw 'Failed to parse response: not well-formed JSON was received';
+		}
+		return resp;
+	};
+
+	this.getStatus = function() {
+		return this.request.getStatus();
+	};
+};
+
+const CWebhookHelper = {
+	createProblemURL: function(event_source, zabbix_url, trigger_id, event_id) {
+		if (event_source === '0') {
+			return zabbix_url + '/tr_events.php?triggerid=' + trigger_id + '&eventid=' + event_id;
+		}
+		if (event_source === '4') {
+			return zabbix_url + '/zabbix.php?action=service.list';
+		}
+		return zabbix_url;
+	}
+};
+
+const serviceLogName = 'GLPi Webhook',
+	Logger = new CLogger(serviceLogName),
+	GLPi = CWebhook;
+
+GLPi.prototype.onCheckParams = function() {
+	CParamValidator.validate({
+		alert_message: { type: 'string' },
+		alert_subject: { type: 'string' },
+		zabbix_url: { type: 'string', url: true },
+		glpi_url: { type: 'string', url: true },
+		glpi_token: { type: 'string' },
+		app_token: { type: 'string' }
+	}, this.params);
+
+	if (this.params.event_source === '0') {
+		CParamValidator.validate({
+			trigger_id: { type: 'integer' },
+			event_id: { type: 'integer' }
+		}, this.params);
+
+		this.params.zabbix_url = CWebhookHelper.createProblemURL(
+			this.params.event_source,
+			this.params.zabbix_url,
+			this.params.trigger_id,
+			this.params.event_id
+		);
+	}
+
+	var sev = Number(this.params.event_nseverity);
+	if (isNaN(sev)) sev = 2;
+	if (sev < 1) sev = 1;
+	if (sev > 5) sev = 5;
+
+	this.ticketContent = this.params.alert_message
+		+ '<br><a href="' + this.params.zabbix_url + '">Link to problem in Zabbix</a>';
+
+	this.data = {
+		input: {
+			name: this.params.alert_subject,
+			content: this.ticketContent,
+			type: 1,
+			urgency: sev,
+			impact: sev
+		}
+	};
+
+	this.result = { tags: {} };
+};
+
+GLPi.prototype.getAuthToken = function() {
+	this.request.clearHeader();
+	this.request.addHeaders({
+		'App-Token': this.params.app_token,
+		'Authorization': 'user_token ' + this.params.glpi_token
+	});
+
+	var response = this.request.jsonRequest('post', this.params.glpi_url + '/apirest.php/initSession', {});
+
+	if ([200, 201].indexOf(this.request.getStatus()) === -1) {
+		Logger.log(Logger.INFO, 'HTTP code: ' + this.request.getStatus());
+		Logger.log(Logger.INFO, 'Request not successful. Received response: ' + JSON.stringify(response));
+		throw 'Unknown INFO. Check debug log for more information.';
+	}
+
+	if (!CParamValidator.isType(response.session_token, 'string') || CParamValidator.isEmpty(response.session_token)) {
+		throw 'Required GLPi sessionToken is not received.';
+	}
+
+	return response.session_token;
+};
+
+GLPi.prototype.sendRequest = function(method, path, data) {
+	this.request.clearHeader();
+	this.request.addHeaders({
+		'App-Token': this.params.app_token,
+		'Session-Token': this.params.authToken
+	});
+
+	var response = this.request.jsonRequest(method, this.params.glpi_url + path, data);
+
+	if ([200, 201, 204].indexOf(this.request.getStatus()) === -1) {
+		Logger.log(Logger.INFO, 'HTTP code: ' + this.request.getStatus());
+		Logger.log(Logger.INFO, 'Request not successful. Received response: ' + JSON.stringify(response));
+		throw 'Unknown INFO. Check debug log for more information.';
+	}
+
+	return response;
+};
+
+GLPi.prototype.safeRequest = function(method, path, data) {
+	try {
+		return this.sendRequest(method, path, data);
+	}
+	catch (error) {
+		Logger.log(Logger.WARN, 'safeRequest failed [' + method + ' ' + path + ']: ' + error);
+		return null;
+	}
+};
+
+GLPi.prototype.createTicket = function() {
+	var response = this.sendRequest('post', '/apirest.php/Ticket/', this.data);
+
+	if (!CParamValidator.isDefined(response.id)) {
+		throw 'Cannot create GLPI Ticket. Check debug log for more information.';
+	}
+
+	return response.id;
+};
+
+GLPi.prototype.addFollowup = function() {
+	CParamValidator.validate({ glpi_ticket_id: { type: 'string' } }, this.params);
+
+	var followupData = {
+		input: {
+			items_id: this.params.glpi_ticket_id,
+			itemtype: 'Ticket',
+			content: this.ticketContent
+		}
+	};
+
+	return this.sendRequest(
+		'post',
+		'/apirest.php/Ticket/' + this.params.glpi_ticket_id + '/ITILFollowup',
+		followupData
+	);
+};
+
+GLPi.prototype.setTicketStatus = function(status) {
+	CParamValidator.validate({ glpi_ticket_id: { type: 'string' } }, this.params);
+
+	var updateData = {
+		input: {
+			id: this.params.glpi_ticket_id,
+			status: status
+		}
+	};
+
+	return this.sendRequest(
+		'put',
+		'/apirest.php/Ticket/' + this.params.glpi_ticket_id,
+		updateData
+	);
+};
+
+GLPi.prototype.addSolution = function() {
+	CParamValidator.validate({ glpi_ticket_id: { type: 'string' } }, this.params);
+
+	var solutionData = {
+		input: {
+			items_id: this.params.glpi_ticket_id,
+			itemtype: 'Ticket',
+			content: this.ticketContent,
+			status: 5
+		}
+	};
+
+	var response = this.safeRequest(
+		'post',
+		'/apirest.php/Ticket/' + this.params.glpi_ticket_id + '/ITILSolution',
+		solutionData
+	);
+
+	if (response !== null) {
+		Logger.log(Logger.INFO, 'Solution created using nested Ticket endpoint.');
+		return response;
+	}
+
+	response = this.safeRequest(
+		'post',
+		'/apirest.php/ITILSolution',
+		solutionData
+	);
+
+	if (response !== null) {
+		Logger.log(Logger.INFO, 'Solution created using generic ITILSolution endpoint.');
+		return response;
+	}
+
+	Logger.log(Logger.WARN, 'Could not create ITILSolution in any tested endpoint.');
+	return null;
+};
+
+GLPi.prototype.markAsSolved = function() {
+	CParamValidator.validate({ glpi_ticket_id: { type: 'string' } }, this.params);
+
+	var solutionResponse = this.addSolution();
+
+	var statusResponse = this.safeRequest(
+		'put',
+		'/apirest.php/Ticket/' + this.params.glpi_ticket_id,
+		{
+			input: {
+				id: this.params.glpi_ticket_id,
+				status: 5
+			}
+		}
+	);
+
+	if (solutionResponse !== null || statusResponse !== null) {
+		Logger.log(Logger.INFO, 'Ticket ' + this.params.glpi_ticket_id + ' marked as solved or solution added.');
+		return true;
+	}
+
+	throw 'Unable to mark ticket as solved.';
+};
+
+GLPi.prototype.onProblem = function(alert) {
+	Logger.log(Logger.INFO, 'Source: ' + alert.source + '; Event: ' + alert.event);
+	const ticket_id = this.createTicket();
+	this.result.tags.__zbx_glpi_ticket_id = ticket_id;
+	this.result.tags.__zbx_glpi_link = this.params.glpi_url + '/front/ticket.form.php?id=' + ticket_id;
+	return this.result;
+};
+
+GLPi.prototype.onUpdate = function(alert) {
+	Logger.log(Logger.INFO, 'Source: ' + alert.source + '; Event: ' + alert.event);
+	this.addFollowup();
+	return this.result;
+};
+
+GLPi.prototype.onResolve = function(alert) {
+	Logger.log(Logger.INFO, 'Source: ' + alert.source + '; Event: ' + alert.event);
+	this.addFollowup();
+	this.markAsSolved();
+	return this.result;
+};
+
+GLPi.prototype.onDiscovery = function() {
+	return this.createTicket();
+};
+
+GLPi.prototype.onAutoreg = function() {
+	return this.createTicket();
+};
+
+try {
+	var hook = new GLPi(value);
+	hook.request = new CHttpRequest(Logger);
+	hook.params.authToken = hook.getAuthToken();
+	return hook.run();
+}
+catch (error) {
+	Logger.log(Logger.WARN, 'notification failed: ' + error);
+	throw 'Sending failed: ' + error;
+}
